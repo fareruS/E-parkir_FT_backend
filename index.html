@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="id">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>tes parkir asal jadi</title>
+  <style>
+    body {
+      font-family: monospace, sans-serif;
+      max-width: 920px;
+      margin: 18px auto;
+      padding: 0 14px;
+    }
+
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 10px 0;
+      align-items: center;
+    }
+
+    button {
+      padding: 7px 11px;
+      cursor: pointer;
+    }
+
+    canvas {
+      max-width: 100%;
+      border: 1px dashed #666;
+      display: block;
+      margin-top: 10px;
+    }
+
+    pre {
+      background: #eee;
+      padding: 10px;
+      overflow: auto;
+      font-size: 12px;
+    }
+  </style>
+</head>
+
+<body>
+  <h2>prototipe deteksi parkir (asal jalan dulu)</h2>
+  <p>nyoba jalanin model ai nya di VPS gweh. kalo servernya error, browser bakal jalanin yolo nya <code>best.onnx</code>
+    sendiri.</p>
+
+  <div id="cameras" class="row">me ngngambil daftar cctv...</div>
+
+  <div class="row">
+    <label><input type="checkbox" id="force-fallback"> simulasi server mati (paksa jalanin model di browser)</label>
+  </div>
+
+  <div class="row">
+    <input type="file" id="local-file" accept="image/*">
+    <button type="button" id="server-btn">cek pake server vps</button>
+    <button type="button" id="local-btn">tes lokal di browser </button>
+  </div>
+
+  <div id="status">klik salah satu cctv di atas buat coba mas.</div>
+  <pre id="debug-log"
+    style="background:#111;color:#86efac;max-height:240px;white-space:pre-wrap;">log debug ntar muncul disini...</pre>
+  <canvas id="canvas"></canvas>
+  <pre id="output">{}</pre>
+
+  <script>
+    const CLASSES = ['mobil', 'motor'];
+    const CONF_THRES = 0.35;
+    const NMS_THRES = 0.45;
+    const INPUT_SIZE = 640;
+
+    const statusEl = document.getElementById('status');
+    const debugLogEl = document.getElementById('debug-log');
+    const outputEl = document.getElementById('output');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const forceFallbackEl = document.getElementById('force-fallback');
+
+    let ortSessionPromise = null;
+    let activeStream = null;
+    let logT0 = 0;
+
+    function resetLog() {
+      logT0 = performance.now();
+      debugLogEl.textContent = '';
+    }
+
+    function logStep(msg) {
+      const elapsed = Math.round(performance.now() - logT0);
+      debugLogEl.textContent += `[+${elapsed} ms] ${msg}\n`;
+      debugLogEl.scrollTop = debugLogEl.scrollHeight;
+    }
+
+    function loadScript(src) {
+      return new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = src;
+        s.onload = resolve;
+        s.onerror = () => reject(new Error('waduh gagal load ' + src));
+        document.head.appendChild(s);
+      });
+    }
+
+    async function getLocalSession() {
+      if (!ortSessionPromise) {
+        ortSessionPromise = (async () => {
+          statusEl.textContent = 'bentar, lagi download onnxruntime-web + best.onnx di browser...';
+          if (!window.ort) {
+            const tScript = performance.now();
+            logStep('lagi narik ort.min.js dari cdn nih...');
+            await loadScript('https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js');
+            logStep(`ort.min.js kelar didownload (${Math.round(performance.now() - tScript)} ms)`);
+          }
+          window.ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+          const tModel = performance.now();
+          logStep('lagi nyiapin /best.onnx di browser (agak lama kalo baru pertama)...');
+          const sess = await window.ort.InferenceSession.create('/best.onnx', { executionProviders: ['wasm'] });
+          logStep(`mantap /best.onnx udah siap (${Math.round(performance.now() - tModel)} ms)`);
+          return sess;
+        })().catch(err => { ortSessionPromise = null; throw err; });
+      }
+      return ortSessionPromise;
+    }
+
+    function iou(a, b) {
+      const ix1 = Math.max(a[0], b[0]), iy1 = Math.max(a[1], b[1]);
+      const ix2 = Math.min(a[2], b[2]), iy2 = Math.min(a[3], b[3]);
+      const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+      const areaA = (a[2] - a[0]) * (a[3] - a[1]);
+      const areaB = (b[2] - b[0]) * (b[3] - b[1]);
+      return inter / (areaA + areaB - inter + 1e-6);
+    }
+
+    async function runLocalOnnx(img) {
+      const session = await getLocalSession();
+      const origW = img.naturalWidth || img.width;
+      const origH = img.naturalHeight || img.height;
+
+      const tPre = performance.now();
+      const scale = Math.min(INPUT_SIZE / origW, INPUT_SIZE / origH);
+      const nw = Math.round(origW * scale);
+      const nh = Math.round(origH * scale);
+      const left = Math.round((INPUT_SIZE - nw) / 2 - 0.1);
+      const top = Math.round((INPUT_SIZE - nh) / 2 - 0.1);
+
+      const off = document.createElement('canvas');
+      off.width = INPUT_SIZE;
+      off.height = INPUT_SIZE;
+      const octx = off.getContext('2d');
+      octx.fillStyle = 'rgb(114,114,114)';
+      octx.fillRect(0, 0, INPUT_SIZE, INPUT_SIZE);
+      octx.drawImage(img, left, top, nw, nh);
+
+      const pixels = octx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE).data;
+      const plane = INPUT_SIZE * INPUT_SIZE;
+      const inputData = new Float32Array(3 * plane);
+      for (let i = 0; i < plane; i++) {
+        inputData[i] = pixels[i * 4] / 255.0;
+        inputData[plane + i] = pixels[i * 4 + 1] / 255.0;
+        inputData[2 * plane + i] = pixels[i * 4 + 2] / 255.0;
+      }
+      logStep(`browser resize gambar (${origW}x${origH} -> 640x640): ${Math.round(performance.now() - tPre)} ms`);
+
+      const tRun = performance.now();
+      const tensor = new window.ort.Tensor('float32', inputData, [1, 3, INPUT_SIZE, INPUT_SIZE]);
+      const feeds = { [session.inputNames[0]]: tensor };
+      const results = await session.run(feeds);
+      logStep(`browser jalanin wasm model: ${Math.round(performance.now() - tRun)} ms`);
+
+      const tPost = performance.now();
+      const out = results[session.outputNames[0]].data; // (1, 6, 8400)
+      const anchors = 8400;
+
+      const candidates = [];
+      for (let i = 0; i < anchors; i++) {
+        let bestCid = 0;
+        let bestConf = out[4 * anchors + i];
+        for (let c = 1; c < CLASSES.length; c++) {
+          const score = out[(4 + c) * anchors + i];
+          if (score > bestConf) { bestConf = score; bestCid = c; }
+        }
+        if (bestConf < CONF_THRES) continue;
+
+        const cx = out[i], cy = out[anchors + i], w = out[2 * anchors + i], h = out[3 * anchors + i];
+        const x1 = Math.max(0, Math.min(origW, (cx - w / 2 - left) / scale));
+        const y1 = Math.max(0, Math.min(origH, (cy - h / 2 - top) / scale));
+        const x2 = Math.max(0, Math.min(origW, (cx + w / 2 - left) / scale));
+        const y2 = Math.max(0, Math.min(origH, (cy + h / 2 - top) / scale));
+        candidates.push({ class: CLASSES[bestCid], class_id: bestCid, confidence: bestConf, bbox: [x1, y1, x2, y2] });
+      }
+
+      candidates.sort((a, b) => b.confidence - a.confidence);
+      const kept = [];
+      for (const cand of candidates) {
+        if (!kept.some(k => k.class_id === cand.class_id && iou(k.bbox, cand.bbox) > NMS_THRES)) {
+          kept.push({
+            class: cand.class,
+            class_id: cand.class_id,
+            confidence: Number(cand.confidence.toFixed(4)),
+            bbox: cand.bbox.map(v => Number(v.toFixed(1))),
+          });
+        }
+      }
+      logStep(`beresin nms di browser (${candidates.length} -> ${kept.length} kotak): ${Math.round(performance.now() - tPost)} ms`);
+
+      const counts = { mobil: 0, motor: 0 };
+      for (const d of kept) counts[d.class] = (counts[d.class] || 0) + 1;
+      return {
+        model: 'best.onnx (browser wasm fallback)',
+        image_size: { width: origW, height: origH },
+        counts,
+        total: kept.length,
+        detections: kept,
+      };
+    }
+
+    function drawResult(img, info) {
+      canvas.width = img.naturalWidth || img.width;
+      canvas.height = img.naturalHeight || img.height;
+      ctx.drawImage(img, 0, 0);
+      const sx = canvas.width / (info.image_size?.width || canvas.width);
+      const sy = canvas.height / (info.image_size?.height || canvas.height);
+      const colors = ['#10b981', '#3b82f6'];
+      ctx.font = 'bold 14px sans-serif';
+      for (const det of info.detections || []) {
+        const [rx1, ry1, rx2, ry2] = det.bbox;
+        const x1 = rx1 * sx, y1 = ry1 * sy, x2 = rx2 * sx, y2 = ry2 * sy;
+        const color = colors[det.class_id % colors.length];
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+        const label = `${det.class} ${(det.confidence * 100).toFixed(0)}%`;
+        ctx.fillStyle = color;
+        ctx.fillRect(x1, Math.max(0, y1 - 20), ctx.measureText(label).width + 8, 20);
+        ctx.fillStyle = '#fff';
+        ctx.fillText(label, x1 + 4, Math.max(15, y1 - 5));
+      }
+    }
+
+    function loadImage(src) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = reject;
+        img.src = src;
+      });
+    }
+
+    function openCamera(camId) {
+      if (activeStream) {
+        activeStream.close();
+        activeStream = null;
+      }
+      resetLog();
+      outputEl.textContent = '{}';
+      const skip = forceFallbackEl.checked ? '?skip_server=1' : '';
+      const streamUrl = `/api/cameras/${encodeURIComponent(camId)}/detect-stream${skip}`;
+      statusEl.textContent = `lagi nembak ${camId}, sabar yak...`;
+      logStep(`nembak ${streamUrl}...`);
+
+      let finished = false;
+      let receivedInfo = null;
+      let receivedSource = null;
+      let jsonArrivedMs = null;
+      const es = new EventSource(streamUrl);
+      activeStream = es;
+
+      es.addEventListener('step', (e) => {
+        const data = JSON.parse(e.data);
+        if (!receivedInfo) statusEl.textContent = data.msg;
+        logStep(data.msg);
+      });
+
+      es.addEventListener('result', (e) => {
+        const data = JSON.parse(e.data);
+        receivedInfo = data.info;
+        receivedSource = data.source;
+        jsonArrivedMs = Math.round(performance.now() - logT0);
+        const kb = (e.data.length / 1024).toFixed(1);
+        const c = receivedInfo.counts;
+        logStep(`eh datanya udah nyampe duluan nih (${kb} KB)! mobil=${c.mobil}, motor=${c.motor}, total=${receivedInfo.total}. gambarnya nyusul bentar...`);
+        statusEl.textContent = `data udah dapet [${camId}] -> mobil: ${c.mobil}, motor: ${c.motor}, total: ${receivedInfo.total} (lagi nunggu gambarnya...)`;
+        outputEl.textContent = JSON.stringify({ ...receivedInfo, timings_ms: data.timings_ms }, null, 2);
+      });
+
+      es.addEventListener('fail', (e) => {
+        finished = true;
+        es.close();
+        if (activeStream === es) activeStream = null;
+        const data = JSON.parse(e.data);
+        logStep(`yah error: ${data.detail}`);
+        statusEl.textContent = `gagal [${camId}]: ${data.detail}`;
+      });
+
+      es.addEventListener('done', async (e) => {
+        finished = true;
+        es.close();
+        if (activeStream === es) activeStream = null;
+        try {
+          const totalBeforeDecode = performance.now() - logT0;
+          const payloadKb = Math.round(e.data.length / 1024);
+          const data = JSON.parse(e.data);
+          const tm = data.timings_ms || {};
+          const approxTransferMs = Math.max(0, Math.round(totalBeforeDecode - (tm.server_total_ms || 0)));
+          logStep(`oke gambarnya udah nyampe (${payloadKb} KB, jaringan ~${approxTransferMs} ms). tempel ke canvas...`);
+
+          const img = await loadImage(`data:image/jpeg;base64,${data.image_b64}`);
+          let info = receivedInfo || data.info;
+          let usedSource = receivedSource || data.source;
+          if (data.fallback_needed) {
+            info = await runLocalOnnx(img);
+            const reason = data.server_error || 'pura2 server mati';
+            usedSource = `browser_onnx (${reason})`;
+          }
+
+          drawResult(img, info);
+          const totalMs = Math.round(performance.now() - logT0);
+          logStep(
+            `REKAP: json ${jsonArrivedMs ?? '?'} ms | ffmpeg ${tm.grab_ffmpeg_ms ?? '?'} ms | ` +
+            `onnx ${tm.inference_ms ?? 0} ms | gambar ${tm.preview_kb ?? '?'} KB | TOTAL ${totalMs} ms`
+          );
+          statusEl.textContent = `kelar [${camId}] (${usedSource}) -> mobil: ${info.counts.mobil}, motor: ${info.counts.motor}, total: ${info.total}`;
+          outputEl.textContent = JSON.stringify({ ...info, timings_ms: tm }, null, 2);
+        } catch (err) {
+          logStep(`error di browser nih: ${err.message}`);
+          statusEl.textContent = `gagal [${camId}]: ${err.message}`;
+        }
+      });
+
+      es.onerror = () => {
+        if (finished) return;
+        es.close();
+        if (activeStream === es) activeStream = null;
+        logStep('yah koneksi SSE ke server putus di tengah jalan.');
+        statusEl.textContent = `gagal [${camId}]: koneksi ke server putus.`;
+      };
+    }
+
+    async function init() {
+      try {
+        const res = await fetch('/api/cameras');
+        const cams = await res.json();
+        const box = document.getElementById('cameras');
+        box.innerHTML = '';
+        for (const cam of cams) {
+          const btn = document.createElement('button');
+          btn.textContent = cam.id + (cam.insecure ? ' (tls ngaco)' : '');
+          btn.onclick = () => openCamera(cam.id);
+          box.appendChild(btn);
+        }
+      } catch (err) {
+        document.getElementById('cameras').textContent = 'gagal ambil list kamera: ' + err.message;
+      }
+    }
+
+    document.getElementById('server-btn').onclick = async () => {
+      const file = document.getElementById('local-file').files[0];
+      if (!file) { statusEl.textContent = 'pilih file gambarnya dulu dong.'; return; }
+      resetLog();
+      statusEl.textContent = 'lagi ngirim gambar ke vps...';
+      logStep(`upload ${file.name} (${Math.round(file.size / 1024)} KB) ke /api/detect...`);
+      outputEl.textContent = '{}';
+      const url = URL.createObjectURL(file);
+      try {
+        const form = new FormData();
+        form.append('file', file);
+        const [img, res] = await Promise.all([
+          loadImage(url),
+          fetch('/api/detect', { method: 'POST', body: form }),
+        ]);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        const tm = data.timings_ms || {};
+        logStep(`vps kelar: decode ${tm.decode_ms} ms | onnx ${tm.inference_ms} ms | server ${tm.server_total_ms} ms`);
+        drawResult(img, data.info);
+        logStep(`TOTAL sampe gambar muncul: ${Math.round(performance.now() - logT0)} ms`);
+        statusEl.textContent = `kelar via ${data.source} (${data.info.inference_ms} ms) -> mobil: ${data.info.counts.mobil}, motor: ${data.info.counts.motor}, total: ${data.info.total}`;
+        outputEl.textContent = JSON.stringify({ ...data.info, timings_ms: tm }, null, 2);
+      } catch (err) {
+        logStep(`yah gagal: ${err.message}`);
+        statusEl.textContent = `gagal deteksi di server: ${err.message}`;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+
+    document.getElementById('local-btn').onclick = async () => {
+      const file = document.getElementById('local-file').files[0];
+      if (!file) { statusEl.textContent = 'pilih gambar dulu bro.'; return; }
+      resetLog();
+      logStep(`buka file lokal ${file.name} (${Math.round(file.size / 1024)} KB)...`);
+      const url = URL.createObjectURL(file);
+      try {
+        const img = await loadImage(url);
+        const info = await runLocalOnnx(img);
+        drawResult(img, info);
+        logStep(`TOTAL proses lokal di browser: ${Math.round(performance.now() - logT0)} ms`);
+        statusEl.textContent = `kelar di browser -> mobil: ${info.counts.mobil}, motor: ${info.counts.motor}, total: ${info.total}`;
+        outputEl.textContent = JSON.stringify(info, null, 2);
+      } catch (err) {
+        logStep(`yah error lokal: ${err.message}`);
+        statusEl.textContent = `gagal di browser: ${err.message}`;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+
+    init();
+  </script>
+</body>
+
+</html>

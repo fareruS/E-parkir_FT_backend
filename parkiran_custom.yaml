@@ -1,0 +1,10 @@
+type: yolo11
+name: yolo11s-parkiran-custom
+provider: Ultralytics
+display_name: YOLO11s DUA
+model_path: best.onnx
+nms_threshold: 0.45
+confidence_threshold: 0.35
+classes:
+  - mobil
+  - motor

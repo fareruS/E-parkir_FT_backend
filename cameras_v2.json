@@ -1,0 +1,39 @@
+{
+  "output_dir": "captures_v2",
+  "photos_per_hour": 15,
+  "max_workers": 5,
+  "stagger_seconds": 1.0,
+  "timeout": 25.0,
+  "retries": 3,
+  "retry_backoff_seconds": 2.0,
+  "recovery_delay_seconds": 30.0,
+  "insecure": false,
+  "cameras": [
+    {
+      "name": "wiraraja_02",
+      "url": "https://cctv.wiraraja.ac.id/video/cam2/main_stream.m3u8",
+      "insecure": true
+    },
+    {
+      "name": "unpak_02",
+      "url": "https://live-cctv.unpak.ac.id/memfs/ad376354-6f03-4f1a-a279-0a8ac8849654_output_0.m3u8?session=CgnZBLDrjobtteiWCYw6Bu"
+    },
+    {
+      "name": "unpak_03",
+      "url": "https://live-cctv.unpak.ac.id/memfs/8de55adc-14af-46c8-b3f4-d983e6bee749_output_0.m3u8?session=2rtQnSxK5kCRGr8ja3RcLG"
+    },
+    {
+      "name": "unpak_04",
+      "url": "https://live-cctv.unpak.ac.id/memfs/97c8aeea-c37e-44e3-8837-420939a1b8f6_output_0.m3u8?session=9QxdTPjHxL73LWE9V29DjH"
+    },
+    {
+      "name": "wiraraja_09",
+      "url": "https://cctv.wiraraja.ac.id/video/cam9/main_stream.m3u8",
+      "insecure": true
+    },
+    {
+      "name": "wiraraja_04",
+      "url": "https://cctv.wiraraja.ac.id/video/cam4/main_stream.m3u8"
+    }
+  ]
+}
